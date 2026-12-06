@@ -165,6 +165,11 @@ def fetch_raw_close_finlab():
     return {s: (anchor, float(v)) for s, v in last.items() if v > 0}
 
 
+def _now():
+    """現在時間（台灣）。獨立成函式，測試時可替換成假時間來驗證盤中保護。"""
+    return pd.Timestamp.now()
+
+
 def pick_candidates(prepared, raw, tol=0.005):
     """挑出需 Fugle 校正的個股。
 
@@ -348,13 +353,15 @@ def main():
     # 盤中保護：台股 13:30 收盤。GitHub 排程延遲可達 7 小時以上，02:30 的排程曾落在
     # 09:52 執行，把未完成的盤中 K 棒當成當日收盤寫出（11-25、11-26 即如此）。
     # 因此 14:00 前一律丟棄「今日」那根，當日收盤由隔天的排程補上。
-    now = pd.Timestamp.now()          # workflow 已設 TZ=Asia/Taipei
+    # 注意變數名稱：不可用 t0，那是 main() 開頭計算總耗時用的 time.time()
+    #（12-04~12-05 曾因此在 14:00 前的執行全數崩潰）
+    now = _now()                      # workflow 已設 TZ=Asia/Taipei
     if now.hour < 14:
-        t0 = now.normalize()
-        n = sum(1 for d in prepared.values() if len(d) and d.index[-1] == t0)
+        cut = now.normalize()
+        n = sum(1 for d in prepared.values() if len(d) and d.index[-1] == cut)
         if n:
-            prepared = {k: (d[d.index < t0] if len(d) else d) for k, d in prepared.items()}
-            print(f'  盤中保護：尚未收盤，丟棄 {t0.date()} 未完成 K 棒 {n} 檔', flush=True)
+            prepared = {k: (d[d.index < cut] if len(d) else d) for k, d in prepared.items()}
+            print(f'  盤中保護：尚未收盤，丟棄 {cut.date()} 未完成 K 棒 {n} 檔', flush=True)
 
     print(f'[3/3] 寫出與計算指標…', flush=True)
     keep = pd.Timestamp.today() - pd.Timedelta(days=420)
