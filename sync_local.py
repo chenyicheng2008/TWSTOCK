@@ -15,6 +15,8 @@ REPO = 'chenyicheng2008/TWSTOCK'
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TARGET = r'C:\Users\cheny\Pictures\Claud\fugle\data'
 LOG = os.path.join(HERE, 'sync_local.log')
+# 由雲端產生、本機不應保留修改的檔案
+GENERATED = ['market_of.json']
 
 # (Release 附件名, 寫出檔名, 是否 gzip)
 ASSETS = [
@@ -60,6 +62,11 @@ def main():
 
     # 1. git pull（網路瞬斷時重試：09-14 曾出現 fetch-pack unexpected disconnect）
     env = dict(os.environ, GIT_TERMINAL_PROMPT='0')     # 不跳互動式登入，避免卡住
+    # 雲端產生的檔案若在本機被改動（例如在本機試跑管線會更新市場別快取），
+    # git pull 會拒絕合併、整次同步拿到舊資料（12-06 即如此）。這些檔以雲端為準，先還原。
+    subprocess.run(['git', '-C', HERE, 'checkout', '--', *GENERATED],
+                   capture_output=True, text=True, env=env,
+                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     for k in range(1, 4):
         # CREATE_NO_WINDOW：排程以 pythonw 執行時，git 不另開主控台視窗（視窗被關掉會中止同步）
         r = subprocess.run(['git', '-C', HERE, 'pull', '--ff-only', '-q'],
