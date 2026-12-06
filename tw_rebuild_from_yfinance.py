@@ -24,6 +24,7 @@ FIELDNAMES = ['date', 'open', 'high', 'low', 'close', 'volume', 'turnover', 'cha
 
 CHUNK, PAUSE = 100, 2          # 實測穩定的節流參數
 PERIOD = 'max'                 # 完整歷史（台股多可回溯至 2000 年），耗時與 10y 幾乎相同
+NORMAL_FAILED = 60             # 長期停牌/已下市造成的常態失敗數上限
 
 
 def load_tickers():
@@ -109,6 +110,24 @@ def download_all(pairs):
         still = []
         for i in range(0, len(swapped), CHUNK):
             g, m = fetch(swapped[i:i + CHUNK])
+            out.update(g); still += m
+            time.sleep(PAUSE)
+        failed = still
+
+    # 重試3：Yahoo 限流時，下載後段的批次會大量部分失敗（12-06 第 17~23 批共 366 檔
+    # 漏抓、停在前一版）。上面兩輪只等 5 秒、每批 100 檔，限流期間一樣失敗。
+    # 失敗數明顯偏高時，以較小批次、較長間隔再試；約 40~60 檔為長期停牌或已下市，屬正常。
+    # 注意：failed 此時是「反向後綴」，要換回原本（已依官方清單校正）的後綴。
+    failed = [(s, alt_suffix(t)) for s, t in failed]
+    for k in range(1, 4):
+        if len(failed) <= NORMAL_FAILED:
+            break
+        wait = 30 * k
+        print(f'重試 {len(failed)} 檔（疑似限流，等 {wait}s、每批 25）…', flush=True)
+        time.sleep(wait)
+        still = []
+        for i in range(0, len(failed), 25):
+            g, m = fetch(failed[i:i + 25])
             out.update(g); still += m
             time.sleep(PAUSE)
         failed = still
