@@ -237,6 +237,55 @@ def pick_candidates(prepared, raw, tol=0.005):
     return cands
 
 
+def _read_ohlc(path):
+    d = pd.read_csv(path, index_col='date', parse_dates=True)
+    return d[['open', 'high', 'low', 'close', 'volume']].astype(float).sort_index()
+
+
+def fugle_fallback(sym, now):
+    """yfinance 失敗的個股：以既有個股檔為歷史，接上 Fugle 最近 FUGLE_BACKFILL_DAYS 天。
+
+    雲端主機為共用 IP，常被 Yahoo 限流（12-06 一次 430 檔失敗、退避重試後仍是），
+    Fugle 用自己的金鑰，不受影響。回傳 (daily, weekly, monthly)，無法補時回傳 None。
+
+    還原基準：以重疊區最早一日的 Fugle 還原收盤為錨點，既有日線與週線一併縮放
+    （期間若有除權息，兩段基準差一個股利，不對齊會出現假跳空）。
+    月線：既有檔只有近 420 天日線＋完整週線。日線涵蓋的月份精確重算，更早的月份由週線
+    近似（跨月的週歸入週一所在月份，只影響長週期 EMA 的極小部分）。
+    """
+    dpath, wpath = f'{BASE}/daily/{sym}.csv', f'{BASE}/weekly/{sym}.csv'
+    if not (os.path.exists(dpath) and os.path.exists(wpath)):
+        return None
+    old_d, old_w = _read_ohlc(dpath), _read_ohlc(wpath)
+    if old_d.empty or old_w.empty or old_d.index[-1] < now.normalize() - pd.Timedelta(days=30):
+        return None                                   # 長期無交易（停牌/下市）：不補
+    rows = fugle_daily(sym, (now - pd.Timedelta(days=FUGLE_BACKFILL_DAYS)).strftime('%Y-%m-%d'),
+                       now.strftime('%Y-%m-%d'))
+    time.sleep(1.05)
+    if not rows:
+        return None
+    f = pd.DataFrame(rows)
+    f['date'] = pd.to_datetime(f['date'].str[:10])
+    f = f.set_index('date')[['open', 'high', 'low', 'close', 'volume']].astype(float).sort_index()
+    if now.hour < 14:
+        f = f[f.index < now.normalize()]              # 盤中保護
+    common = old_d.index.intersection(f.index)
+    if f.empty or len(common) == 0 or old_d.loc[common[0], 'close'] == 0:
+        return None                                   # 無重疊日：無從對齊，不補
+    scale = f.loc[common[0], 'close'] / old_d.loc[common[0], 'close']
+    px = ['open', 'high', 'low', 'close']
+    old_d[px] = old_d[px] * scale
+    old_w[px] = old_w[px] * scale
+    daily = pd.concat([old_d[old_d.index < f.index[0]], f])
+    wcut = f.index[0] - pd.Timedelta(days=f.index[0].weekday())      # 該週週一（週線標籤）
+    wk = pd.concat([old_w[old_w.index < wcut],
+                    resample_ohlc(daily[daily.index >= wcut], 'W-MON')])
+    mcut = pd.offsets.MonthBegin().rollforward(daily.index[0].normalize())
+    mo = pd.concat([resample_ohlc(old_w[old_w.index < mcut], 'MS'),
+                    resample_ohlc(daily[daily.index >= mcut], 'MS')])
+    return daily, wk, mo
+
+
 def fugle_correct(sym, ydf):
     """用 Fugle 校正近期資料，並把 yfinance 歷史錨定到 Fugle 還原基準"""
     to = pd.Timestamp.today().strftime('%Y-%m-%d')
@@ -325,7 +374,7 @@ def main():
     if len(failed) > NORMAL_FAILED:
         # GitHub 會把這行轉成公開的警告標註（不必登入即可看到）
         print(f'::warning title=yfinance 下載失敗偏多::{len(failed)} 檔下載失敗'
-              f'（常態約 {NORMAL_FAILED} 檔以內），這些個股本次不會更新', flush=True)
+              f'（常態約 {NORMAL_FAILED} 檔以內），將改由 Fugle 補抓', flush=True)
 
     # ── 2. 篩出需 Fugle 校正者 ──────────────────────────────────────
     prepared = {s: to_ohlc(df) for s, df in data.items() if len(df) >= 30}
@@ -386,6 +435,35 @@ def main():
         mo_rows.append({'symbol': s, 'date': mo.index[-1].strftime('%Y-%m-%d'), **mi.to_dict()})
         wrote += 1
 
+    # yfinance 失敗者改由 Fugle 接續既有個股檔
+    fb = [s for s in failed if s not in prepared]
+    fb_ok = 0
+    if fb:
+        print(f'  Fugle 補抓 yfinance 失敗者：候選 {len(fb)} 檔…', flush=True)
+        for i, s in enumerate(fb, 1):
+            try:
+                res = fugle_fallback(s, now)
+            except Exception as e:
+                print(f'    {s} 補抓失敗: {str(e)[:60]}', flush=True)
+                continue
+            if res is None:
+                continue
+            d, wk, mo = res
+            if len(wk) < 10 or len(mo) < 6:
+                continue
+            write_csv(f'{ddir}/{s}.csv', d[d.index >= keep])
+            write_csv(f'{wdir}/{s}.csv', wk)
+            wi = add_indicators(wk, [5, 10, 20, 60]).iloc[-1]
+            mi = add_indicators(mo, [3, 6, 12]).iloc[-1]
+            wk_rows.append({'symbol': s, 'date': wk.index[-1].strftime('%Y-%m-%d'), **wi.to_dict()})
+            mo_rows.append({'symbol': s, 'date': mo.index[-1].strftime('%Y-%m-%d'), **mi.to_dict()})
+            wrote += 1
+            fb_ok += 1
+            if i % 100 == 0:
+                print(f'    {i}/{len(fb)}（成功 {fb_ok}）', flush=True)
+        print(f'  Fugle 補抓完成：{fb_ok}/{len(fb)} 檔'
+              f'（其餘多為停牌/下市，既有檔不變）', flush=True)
+
     if not a.dry:
         pd.DataFrame(wk_rows).to_csv(f'{BASE}/tw_weekly_indicators.csv',
                                      index=False, encoding='utf-8-sig')
@@ -398,7 +476,7 @@ def main():
         except Exception as e:
             print(f'market_category 更新失敗: {str(e)[:60]}', flush=True)
 
-    print(f'\n完成：寫出 {wrote} 檔、Fugle 校正 {corrected}/{len(cands)}、'
+    print(f'\n完成：寫出 {wrote} 檔（含 Fugle 補抓 {fb_ok}）、Fugle 校正 {corrected}/{len(cands)}、'
           f'總耗時 {(time.time()-t0)/60:.1f} 分鐘', flush=True)
     if wk_rows:
         print(f'週指標最新日: {max(r["date"] for r in wk_rows)}', flush=True)
