@@ -318,6 +318,9 @@ def main():
     ap.add_argument('--tol', type=float, default=0.005,
                     help='還原價/原始價 偏離門檻，超過即送 Fugle 校正 (預設0.5%%)')
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--fugle-only', action='store_true',
+                    help='不用 yfinance，全部以 Fugle 接續既有個股檔'
+                         '（Yahoo 嚴重限流時備用；約 35~40 分鐘，新上市股不會更新）')
     a = ap.parse_args()
 
     sfx = '_hy' if a.dry else ''
@@ -368,10 +371,14 @@ def main():
     print(f'  依官方清單校正 yfinance 後綴: {fixed} 檔', flush=True)
 
     # ── 1. yfinance 全市場長歷史 ────────────────────────────────────
-    print(f'[1/3] yfinance 下載 {len(pairs)} 檔…', flush=True)
-    data, failed = download_all(pairs)
-    print(f'  完成 {len(data)} 檔、{(time.time()-t0)/60:.1f} 分鐘', flush=True)
-    if len(failed) > NORMAL_FAILED:
+    if a.fugle_only:
+        print(f'[1/3] --fugle-only：略過 yfinance，{len(pairs)} 檔全部改由 Fugle 接續既有個股檔', flush=True)
+        data, failed = {}, [s for s, _ in pairs]
+    else:
+        print(f'[1/3] yfinance 下載 {len(pairs)} 檔…', flush=True)
+        data, failed = download_all(pairs)
+        print(f'  完成 {len(data)} 檔、{(time.time()-t0)/60:.1f} 分鐘', flush=True)
+    if not a.fugle_only and len(failed) > NORMAL_FAILED:
         # GitHub 會把這行轉成公開的警告標註（不必登入即可看到）
         print(f'::warning title=yfinance 下載失敗偏多::{len(failed)} 檔下載失敗'
               f'（常態約 {NORMAL_FAILED} 檔以內），將改由 Fugle 補抓', flush=True)
@@ -379,7 +386,8 @@ def main():
     # ── 2. 篩出需 Fugle 校正者 ──────────────────────────────────────
     prepared = {s: to_ohlc(df) for s, df in data.items() if len(df) >= 30}
     print(f'[2/3] 篩選需 Fugle 校正的個股…', flush=True)
-    cands = pick_candidates(prepared, raw, tol=a.tol)
+    # --fugle-only 時資料全部來自 Fugle，不需再校正
+    cands = [] if a.fugle_only else pick_candidates(prepared, raw, tol=a.tol)
     print(f'  需校正: {len(cands)} 檔 (約 {len(cands)/57:.1f} 分鐘)', flush=True)
 
     corrected = 0

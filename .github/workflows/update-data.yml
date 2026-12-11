@@ -7,6 +7,11 @@ on:
     - cron: '30 18 * * 1-5'    # 主要
     - cron: '30 20 * * 1-5'    # 台灣 04:30 備援；當天已更新過會自動略過
   workflow_dispatch:           # 可在 Actions 頁面手動觸發
+    inputs:
+      fugle_only:
+        description: '不用 yfinance，全部改用 Fugle（Yahoo 嚴重限流時用；約 35~40 分鐘）'
+        type: boolean
+        default: false
   push:                        # 程式或 workflow 有修改時自動驗證一次
     branches: [main]           # （機器人用 GITHUB_TOKEN 提交的資料 commit 不會觸發）
     paths:
@@ -96,7 +101,7 @@ jobs:
       - name: Rebuild data
         run: |
           set +e
-          python tw_rebuild_hybrid.py 2>&1 | tee run.log
+          python tw_rebuild_hybrid.py ${{ inputs.fugle_only && '--fugle-only' || '' }} 2>&1 | tee run.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             msg=$(grep -v -e 'possibly delisted' -e 'Length mismatch' run.log | tail -n 25 \
